@@ -1,0 +1,16 @@
+{
+  "run_id": "a027b961c9844e3ea765a5527550ef65",
+  "model_sha256": "cbaa399f8a538bb84a23a04e1b056a774b47f34aaf84e7f5f4b24bbd403b1ed3",
+  "test_sha256": "06e2707b56e11612d4131c81c96b34b5b63121e75b31bed6cc17a58753d7fc02",
+  "candidate_metadata_sha256": "70b48593a4ed0a88e00b8630cdc3213a70d9d402730df166647aa77ec1662c03",
+  "evaluated_at_utc": "2026-11-28T11:17:15.102065+00:00",
+  "test_rows": 300,
+  "threshold": 0.31,
+  "accuracy": 0.5933333333333334,
+  "precision": 0.5736434108527132,
+  "recall": 0.925,
+  "f1": 0.7081339712918661,
+  "f1_threshold_05": 0.6790123456790124,
+  "baseline_class": 1,
+  "baseline_f1": 0.6956521739130435
+}
