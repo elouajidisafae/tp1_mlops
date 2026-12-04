@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import json
@@ -9,7 +10,7 @@ from uuid import uuid4
 import joblib
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 ROOT: Path = Path(__file__).resolve().parents[1]
@@ -29,6 +30,16 @@ class PredictRequest(BaseModel):
     plan_type: str
     region: str
     request_id: Optional[str] = None
+
+    @field_validator("plan_type", "region")
+    @classmethod
+    def validate_non_empty(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("This field must not be empty")
+
+        return value
 
 
 _model_cache: dict[str, Any] = {"name": None, "model": None}
