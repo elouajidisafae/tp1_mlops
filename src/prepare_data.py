@@ -244,6 +244,7 @@ def main() -> None:
 
 
     print(f"[OK] Fichier prétraité généré : {PROCESSED_PATH}")
+    print("[INFO] Préparation des données en cours")
 
 
 
