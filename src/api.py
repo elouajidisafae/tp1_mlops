@@ -1,307 +1,183 @@
 from __future__ import annotations
 
-
-"""
-API FastAPI de prédiction de churn pour le lab MLOps.
-
-
-Ce service :
-- charge dynamiquement le modèle courant indiqué dans `registry/current_model.txt` ;
-- expose un endpoint `/health` pour vérifier l'état de l'API et du modèle ;
-- expose un endpoint `/predict` pour faire une prédiction de churn à partir
-  de features simples (tenure, plaintes, durée de session, type d’abonnement,
-  région) ;
-- journalise chaque requête de prédiction dans `logs/predictions.log` au
-  format JSON (une ligne par prédiction).
-
-
-Cette API illustre une étape "Serve" dans un pipeline MLOps minimal :
-un modèle versionné est promu côté registry, puis utilisé par un service
-d’inférence léger.
-"""
-
-
 import json
 import time
 from pathlib import Path
-from typing import Any, Optional
-
+from typing import Any
+from uuid import uuid4
 
 import joblib
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
-# ---------------------------------------------------------------------------
-# Constantes de chemin
-# ---------------------------------------------------------------------------
+# Configuration des chemins du projet
+BASE_DIR = Path(__file__).resolve().parents[1]
+
+MODEL_DIRECTORY = BASE_DIR / "models"
+ACTIVE_MODEL_FILE = BASE_DIR / "registry" / "current_model.txt"
+PREDICTION_LOG = BASE_DIR / "logs" / "predictions.log"
+
+app = FastAPI(title="Customer Churn Prediction API")
 
 
-ROOT: Path = Path(__file__).resolve().parents[1]
-MODELS_DIR: Path = ROOT / "models"
-REGISTRY_DIR: Path = ROOT / "registry"
-CURRENT_MODEL_PATH: Path = REGISTRY_DIR / "current_model.txt"
-LOG_PATH: Path = ROOT / "logs" / "predictions.log"
-
-
-# ---------------------------------------------------------------------------
-# Application FastAPI
-# ---------------------------------------------------------------------------
-
-
-app = FastAPI(title="MLOps Lab 01 - Churn API")
-
-
-# ---------------------------------------------------------------------------
-# Schéma d'entrée (Pydantic)
-# ---------------------------------------------------------------------------
+# Validation des données reçues
 class PredictRequest(BaseModel):
-    """
-    Modèle de requête pour l'endpoint /predict.
-
-
-    Champs
-    ------
-    tenure_months : int
-        Ancienneté du client en mois (>= 0).
-    num_complaints : int
-        Nombre de plaintes enregistrées (>= 0).
-    avg_session_minutes : float
-        Durée moyenne de session en minutes (>= 0).
-    plan_type : str
-        Type d’abonnement ("basic", "premium", etc.). Normalisé en minuscules.
-    region : str
-        Région ("NA", "EU", "AF", "AS", ...). Normalisée en majuscules.
-    request_id : Optional[str]
-        Identifiant de corrélation optionnel fourni par le client.
-    """
-
-
     tenure_months: int = Field(..., ge=0, le=200)
     num_complaints: int = Field(..., ge=0, le=50)
     avg_session_minutes: float = Field(..., ge=0.0, le=500.0)
     plan_type: str
     region: str
-    request_id: Optional[str] = None
+    request_id: str | None = None
 
+    @field_validator("plan_type", "region")
+    @classmethod
+    def check_text_field(cls, value: str) -> str:
+        cleaned_value = value.strip()
 
+        if not cleaned_value:
+            raise ValueError("A non-empty value is required.")
 
-# ---------------------------------------------------------------------------
-# Cache de modèle en mémoire
-# ---------------------------------------------------------------------------
+        return cleaned_value
 
 
-_model_cache: dict[str, Any] = {"name": None, "model": None}
+# Gestion du modèle actif
+class ModelManager:
 
+    def __init__(self):
+        self.model_name: str | None = None
+        self.model: Any = None
 
-# ---------------------------------------------------------------------------
-# Fonctions utilitaires (chargement modèle, logging)
-# ---------------------------------------------------------------------------
+    @staticmethod
+    def get_active_model() -> str:
+        if not ACTIVE_MODEL_FILE.is_file():
+            raise FileNotFoundError(
+                "Aucun modèle actif. Exécutez le pipeline "
+                "d'entraînement et de validation."
+            )
 
+        active_name = ACTIVE_MODEL_FILE.read_text(
+            encoding="utf-8"
+        ).strip()
 
+        if not active_name:
+            raise FileNotFoundError(
+                "Le registre ne contient aucune version active."
+            )
 
-def get_current_model_name() -> str:
-    """
-    Lit le nom du modèle courant dans le fichier de registry.
+        return active_name
 
+    def load(self) -> tuple[str, Any]:
+        active_name = self.get_active_model()
 
-    Retour
-    ------
-    str
-        Nom du fichier modèle (ex. "churn_model_v1_20251210_120000.joblib").
+        if self.model_name == active_name and self.model is not None:
+            return active_name, self.model
 
+        model_path = MODEL_DIRECTORY / active_name
 
-    Exceptions
-    ----------
-    FileNotFoundError
-        Si le fichier n'existe pas ou est vide.
-    """
-    if not CURRENT_MODEL_PATH.exists():
-        raise FileNotFoundError(
-            "Aucun modèle courant. Lancer train.py (avec gate) d'abord."
-        )
+        if not model_path.is_file():
+            raise FileNotFoundError(
+                f"Le fichier du modèle est indisponible : {model_path}"
+            )
 
+        self.model = joblib.load(model_path)
+        self.model_name = active_name
 
-    name = CURRENT_MODEL_PATH.read_text(encoding="utf-8").strip()
-    if not name:
-        raise FileNotFoundError(
-            "Fichier current_model.txt vide. Aucun modèle activé."
-        )
+        return active_name, self.model
 
 
-    return name
+model_manager = ModelManager()
 
 
-
-def load_model_if_needed() -> tuple[str, Any]:
-    """
-    Charge le modèle courant en mémoire si nécessaire.
-
-
-    Utilise un cache simple en mémoire (_model_cache) pour éviter
-    de recharger le même modèle à chaque requête.
-
-
-    Retour
-    ------
-    (str, Any)
-        Tuple (nom_du_modèle, objet_modèle_scikit_learn).
-
-
-    Exceptions
-    ----------
-    FileNotFoundError
-        Si le modèle indiqué dans le registry n'existe pas sur disque.
-    """
-    name = get_current_model_name()
-
-
-    # Si le modèle courant est déjà en cache, on le réutilise.
-    if _model_cache["name"] == name and _model_cache["model"] is not None:
-        return name, _model_cache["model"]
-
-
-    # Sinon, chargement depuis le disque
-    path = MODELS_DIR / name
-    if not path.exists():
-        raise FileNotFoundError(f"Modèle introuvable sur disque : {path}")
-
-
-    model = joblib.load(path)
-    _model_cache["name"] = name
-    _model_cache["model"] = model
-
-
-    return name, model
-
-
-
-def log_prediction(payload: dict[str, Any]) -> None:
-    """
-    Ajoute une ligne de log JSON dans le fichier de prédictions.
-
-
-    Chaque prédiction est stockée sur une seule ligne, au format JSON,
-    ce qui permet une ingestion facile par un outil de log / monitoring.
-
-
-    Paramètres
-    ----------
-    payload : dict[str, Any]
-        Dictionnaire représentant la prédiction et son contexte.
-    """
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-
-    with LOG_PATH.open("a", encoding="utf-8") as log_file:
-        log_file.write(json.dumps(payload, ensure_ascii=False) + "\n")
-
-
-
-# ---------------------------------------------------------------------------
-# Endpoints FastAPI
-# ---------------------------------------------------------------------------
-
-
-
-@app.get("/health")
-def health() -> dict[str, Any]:
-    """
-    Endpoint de santé de l'API.
-
-
-    Vérifie simplement qu'un modèle courant est bien configuré.
-
-
-    Retour
-    ------
-    dict
-        - status : "ok" ou "error"
-        - current_model : nom du modèle courant (si OK)
-        - detail : message d'erreur (si error)
-    """
-    try:
-        model_name = get_current_model_name()
-        return {"status": "ok", "current_model": model_name}
-    except Exception as exc:  # pragma: no cover - simple endpoint de debug
-        return {"status": "error", "detail": str(exc)}
-
-
-
-@app.post("/predict")
-def predict(req: PredictRequest) -> dict[str, Any]:
-    """
-    Endpoint de prédiction de churn.
-
-
-    Reçoit les features d’un client, applique le modèle courant et retourne :
-    - la prédiction binaire (0 = reste, 1 = churn),
-    - la probabilité de churn,
-    - la latence d'inférence en millisecondes,
-    - le nom du modèle utilisé,
-    - l'identifiant de requête (s'il est fourni).
-
-
-    Paramètres
-    ----------
-    req : PredictRequest
-        Données d'entrée validées par Pydantic.
-
-
-    Retour
-    ------
-    dict
-        Résultat de la prédiction et métadonnées associées.
-
-
-    Exceptions
-    ----------
-    HTTPException
-        - 500 si le modèle ne peut pas être chargé,
-        - 400 si une erreur survient lors de la prédiction.
-    """
-    try:
-        model_name, model = load_model_if_needed()
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-    # Normalisation minimale côté API (cohérente avec le prétraitement)
-    features = {
-        "tenure_months": req.tenure_months,
-        "num_complaints": req.num_complaints,
-        "avg_session_minutes": req.avg_session_minutes,
-        "plan_type": req.plan_type.strip().lower(),
-        "region": req.region.strip().upper(),
+# Préparation des variables d'entrée
+def prepare_features(request: PredictRequest) -> dict[str, Any]:
+    return {
+        "tenure_months": request.tenure_months,
+        "num_complaints": request.num_complaints,
+        "avg_session_minutes": request.avg_session_minutes,
+        "plan_type": request.plan_type.strip().lower(),
+        "region": request.region.strip().upper(),
     }
 
 
-    X_df = pd.DataFrame([features])
+# Enregistrement des prédictions
+def save_prediction(result: dict[str, Any]) -> None:
+    PREDICTION_LOG.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    record = json.dumps(result, ensure_ascii=False)
+
+    with PREDICTION_LOG.open("a", encoding="utf-8") as file:
+        file.write(record + "\n")
 
 
-    start = time.perf_counter()
+# Vérification de la disponibilité du modèle
+@app.get("/health")
+def health() -> dict[str, Any]:
     try:
-        proba = float(model.predict_proba(X_df)[0][1])
-        pred = int(proba >= 0.5)  # seuil fixe 0.5 (peut être tuné)
-    except Exception as exc:
+        return {
+            "status": "ok",
+            "current_model": model_manager.get_active_model(),
+        }
+
+    except Exception as error:
+        return {
+            "status": "error",
+            "detail": str(error),
+        }
+
+
+# Service de prédiction
+@app.post("/predict")
+def predict(req: PredictRequest) -> dict[str, Any]:
+
+    request_id = (req.request_id or "").strip()
+
+    if not request_id:
+        request_id = str(uuid4())
+
+    try:
+        version, estimator = model_manager.load()
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=str(error)
+        ) from error
+
+    features = prepare_features(req)
+    input_data = pd.DataFrame([features])
+
+    start_time = time.perf_counter()
+
+    try:
+        probability = float(
+            estimator.predict_proba(input_data)[0][1]
+        )
+
+        prediction = int(probability >= 0.5)
+
+    except Exception as error:
         raise HTTPException(
             status_code=400,
-            detail=f"Erreur de prédiction : {exc}",
-        ) from exc
-    latency_ms = (time.perf_counter() - start) * 1000.0
+            detail=f"Impossible de calculer la prédiction : {error}"
+        ) from error
 
+    elapsed_ms = (time.perf_counter() - start_time) * 1000
 
-    out: dict[str, Any] = {
-        "request_id": req.request_id,
-        "model_version": model_name,
-        "prediction": pred,
-        "probability": round(proba, 6),
-        "latency_ms": round(latency_ms, 3),
+    result = {
+        "request_id": request_id,
+        "model_version": version,
+        "prediction": prediction,
+        "probability": round(probability, 6),
+        "latency_ms": round(elapsed_ms, 3),
         "features": features,
         "ts": int(time.time()),
     }
 
+    save_prediction(result)
 
-    log_prediction(out)
-    return out
+    return result

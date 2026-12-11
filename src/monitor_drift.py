@@ -1,194 +1,176 @@
+"""Surveillance des dérives entre les données d'entraînement et de production."""
+
 from __future__ import annotations
-
-
-"""
-Script de détection simple de data drift sur les features d’entrée.
-
-
-Ce script :
-1. Charge les statistiques d'entraînement (moyenne / écart-type) depuis
-   `registry/train_stats.json` (généré par `prepare_data.py`) ;
-2. Charge les requêtes de prédiction récentes depuis `logs/predictions.log`
-   (une prédiction par ligne au format JSON) ;
-3. Compare la moyenne des features observées en production aux moyennes
-   d'entraînement à l'aide d'un score Z :
-      z = |mean_prod - mean_train| / std_train
-4. Déclenche une alerte si z >= z_threshold pour au moins une feature ;
-5. Loggue un message indiquant la possibilité d'envoyer l'alerte vers
-   un outil de monitoring externe (si `MONITORING_TOKEN` est défini).
-
-
-Ce script illustre un mécanisme de monitoring très simple mais pédagogique
-pour un lab MLOps : détecter un drift sur les distributions des features
-d'entrée, en se basant sur les moyennes.
-"""
-
 
 import json
 import os
 from pathlib import Path
 from typing import Final
 
-
 import pandas as pd
 
 
-# ---------------------------------------------------------------------------
-# Configuration & chemins
-# ---------------------------------------------------------------------------
-
-
+# Configuration du monitoring
 MONITORING_TOKEN: str | None = os.getenv("MONITORING_TOKEN")
-
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 TRAIN_STATS_PATH: Final[Path] = ROOT / "registry" / "train_stats.json"
 LOG_PATH: Final[Path] = ROOT / "logs" / "predictions.log"
 
-
-# ---------------------------------------------------------------------------
-# Fonction principale de drift-check
-# ---------------------------------------------------------------------------
-
-
-
-def main(last_n: int = 200, z_threshold: float = 2.5) -> None:
-    """
-    Analyse les derniers logs de prédiction pour détecter un éventuel drift.
+MONITORED_FEATURES = (
+    "tenure_months",
+    "num_complaints",
+    "avg_session_minutes",
+)
 
 
-    Le principe est le suivant :
-    - On récupère les N dernières prédictions dans le fichier de log ;
-    - On en extrait les features numéri ques (tenure, plaintes, durée de
-      session) ;
-    - On calcule la moyenne observée sur ces requêtes ;
-    - On compare à la moyenne d'entraînement via un score Z :
-        z = |mean_prod - mean_train| / std_train
-      (avec un fallback std_train = 1.0 si l'écart-type est très faible).
+def load_training_statistics() -> dict:
+    """Charge les statistiques de référence."""
 
-
-    Paramètres
-    ----------
-    last_n : int, optionnel
-        Nombre maximum de requêtes récentes sur lesquelles faire l'analyse.
-        Défaut : 200.
-    z_threshold : float, optionnel
-        Seuil à partir duquel on considère qu'il y a drift sur une feature.
-        Défaut : 2.5.
-    """
-    # Vérification de l'existence des fichiers nécessaires
     if not TRAIN_STATS_PATH.exists():
         raise FileNotFoundError(
-            "train_stats.json introuvable. "
-            "Lancer d'abord prepare_data.py pour générer les statistiques."
+            "Statistiques d'entraînement indisponibles. "
+            "Exécutez prepare_data.py au préalable."
         )
 
+    return json.loads(
+        TRAIN_STATS_PATH.read_text(encoding="utf-8")
+    )
+
+
+def load_recent_predictions(last_n: int) -> pd.DataFrame:
+    """Récupère les dernières prédictions enregistrées."""
 
     if not LOG_PATH.exists():
-        print("[INFO] Aucun log trouvé. Appeler l'endpoint /predict d'abord.")
-        return
+        print(
+            "[INFO] Aucun historique de prédiction disponible. "
+            "Effectuez d'abord des requêtes sur /predict."
+        )
+        return pd.DataFrame()
+
+    with LOG_PATH.open("r", encoding="utf-8") as file:
+        records = [
+            json.loads(line.strip())
+            for line in file
+            if line.strip()
+        ]
+
+    if not records:
+        print("[INFO] L'historique des prédictions est vide.")
+        return pd.DataFrame()
+
+    return pd.json_normalize(records[-last_n:])
 
 
-    # Chargement des stats d'entraînement (moyennes, std par feature)
-    stats = json.loads(TRAIN_STATS_PATH.read_text(encoding="utf-8"))
+def validate_features(data: pd.DataFrame) -> bool:
+    """Vérifie la présence des variables surveillées."""
 
-
-    # Chargement des lignes de log (une prédiction par ligne JSON)
-    rows: list[dict] = []
-    with LOG_PATH.open("r", encoding="utf-8") as log_file:
-        for line in log_file:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
-
-
-    if not rows:
-        print("[INFO] Fichier de logs vide.")
-        return
-
-
-    # On ne garde que les N dernières requêtes
-    rows = rows[-last_n:]
-
-
-    # Transformation en DataFrame à partir de JSON imbriqué
-    df = pd.json_normalize(rows)
-
-
-    # Colonnes de features à vérifier dans les logs
-    log_feature_cols = [
-        "features.tenure_months",
-        "features.num_complaints",
-        "features.avg_session_minutes",
+    missing = [
+        f"features.{feature}"
+        for feature in MONITORED_FEATURES
+        if f"features.{feature}" not in data.columns
     ]
 
+    if missing:
+        print(f"[WARNING] Variables indisponibles : {missing}")
+        return False
 
-    missing_cols = [col for col in log_feature_cols if col not in df.columns]
-    if missing_cols:
-        print(f"[WARN] Colonnes manquantes dans les logs : {missing_cols}")
-        return
-
-
-    print(f"=== Drift check sur {len(df)} requêtes récentes ===")
-    alerts = 0
+    return True
 
 
-    # Mapping entre noms de colonnes dans les logs et clés du fichier de stats
-    mapping: dict[str, str] = {
-        "features.tenure_months": "tenure_months",
-        "features.num_complaints": "num_complaints",
-        "features.avg_session_minutes": "avg_session_minutes",
-    }
+def calculate_drift_score(
+    production_mean: float,
+    reference_mean: float,
+    reference_std: float,
+) -> float:
+    """Calcule l'écart normalisé entre production et entraînement."""
+
+    denominator = reference_std if reference_std > 1e-9 else 1.0
+
+    return abs(production_mean - reference_mean) / denominator
 
 
-    for log_col, stat_key in mapping.items():
-        mean_prod = float(df[log_col].mean())
-        mean_train = float(stats[stat_key]["mean"])
-        std_train = float(stats[stat_key]["std"])
+def analyze_drift(
+    data: pd.DataFrame,
+    statistics: dict,
+    threshold: float,
+) -> int:
+    """Analyse les variables numériques et compte les alertes."""
 
+    alert_count = 0
 
-        # Protection contre un std trop petit (évite division par 0)
-        if std_train <= 1e-9:
-            std_train = 1.0
+    print(f"\n=== Analyse des {len(data)} dernières prédictions ===")
 
+    for feature in MONITORED_FEATURES:
 
-        z = abs(mean_prod - mean_train) / std_train
+        current_mean = float(data[f"features.{feature}"].mean())
 
+        reference_mean = float(statistics[feature]["mean"])
+        reference_std = float(statistics[feature]["std"])
 
-        print(
-            f"- {stat_key}: "
-            f"mean_prod={mean_prod:.3f} | "
-            f"mean_train={mean_train:.3f} | "
-            f"z={z:.3f}"
+        drift_score = calculate_drift_score(
+            current_mean,
+            reference_mean,
+            reference_std,
         )
 
+        print(f"\nVariable : {feature}")
+        print(f"  Moyenne production    : {current_mean:.3f}")
+        print(f"  Moyenne entraînement : {reference_mean:.3f}")
+        print(f"  Score de dérive      : {drift_score:.3f}")
 
-        if z >= z_threshold:
-            alerts += 1
+        if drift_score >= threshold:
+            alert_count += 1
+
             print(
-                f"  ALERTE: drift probable sur {stat_key} "
-                f"(z >= {z_threshold})"
+                f"  [ALERTE] Dérive potentielle détectée "
+                f"(score >= {threshold})."
             )
 
+    return alert_count
 
-    # Simulation d'un hook vers un outil de monitoring externe
-    if alerts > 0 and MONITORING_TOKEN:
+
+def display_summary(alert_count: int) -> None:
+    """Présente le bilan du monitoring."""
+
+    print("\n=== Bilan du monitoring ===")
+
+    if alert_count == 0:
+        print("[OK] Aucune dérive détectée.")
+        return
+
+    print(f"[WARNING] Nombre d'alertes : {alert_count}")
+    print(
+        "Une analyse complémentaire est recommandée "
+        "avant un éventuel réentraînement."
+    )
+
+    if MONITORING_TOKEN:
         print(
-            "[INFO] Drift détecté — envoi possible vers un outil de "
-            f"monitoring externe (token={MONITORING_TOKEN[:3]}***)"
+            "[INFO] Une intégration avec un service "
+            "de monitoring externe est possible."
         )
 
 
-    if alerts == 0:
-        print("Résultat : aucun drift détecté.")
-    else:
-        print(
-            f"Résultat : {alerts} alerte(s) de drift. "
-            "Analyse recommandée + retraining possible."
-        )
+def main(last_n: int = 200, z_threshold: float = 3.0) -> None:
 
+    statistics = load_training_statistics()
+    predictions = load_recent_predictions(last_n)
+
+    if predictions.empty:
+        return
+
+    if not validate_features(predictions):
+        return
+
+    alerts = analyze_drift(
+        predictions,
+        statistics,
+        z_threshold,
+    )
+
+    display_summary(alerts)
 
 
 if __name__ == "__main__":
-
     main()
