@@ -1,251 +1,150 @@
+"""Nettoyage et contrôle qualité des données de churn client."""
+
 from __future__ import annotations
-
-
-"""
-Module de prétraitement des données de churn.
-
-
-Ce script :
-1. Charge le fichier brut `data/raw.csv` ;
-2. Applique des règles de nettoyage simples :
-   - clip des valeurs négatives sur `avg_session_minutes` ;
-   - normalisation des champs catégoriels (`plan_type`, `region`) ;
-3. Exécute des contrôles qualité (schéma, taux de valeurs manquantes,
-   type des colonnes numériques) ;
-4. Sauvegarde :
-   - un fichier nettoyé `data/processed.csv` ;
-   - un fichier `registry/train_stats.json` contenant moyenne et
-     écart-type des variables numériques (pour normalisation ultérieure).
-
-
-Ce module est typiquement utilisé comme étape "prétraitement" d’un pipeline
-MLOps avant l’entraînement du modèle.
-"""
-
 
 from pathlib import Path
 from typing import Final
 
-
-import json
 import pandas as pd
 
 
-# ---------------------------------------------------------------------------
-# Constantes de chemin
-# ---------------------------------------------------------------------------
-
-
+# Configuration des fichiers
 ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 DATA_DIR: Final[Path] = ROOT / "data"
+
 RAW_PATH: Final[Path] = DATA_DIR / "raw.csv"
 PROCESSED_PATH: Final[Path] = DATA_DIR / "processed.csv"
 TRAIN_STATS_PATH: Final[Path] = ROOT / "registry" / "train_stats.json"
 
 
-# ---------------------------------------------------------------------------
-# Fonctions de validation / qualité des données
-# ---------------------------------------------------------------------------
+# Définition du schéma attendu
+NUMERIC_COLUMNS = [
+    "tenure_months",
+    "num_complaints",
+    "avg_session_minutes",
+]
 
+CATEGORICAL_COLUMNS = [
+    "plan_type",
+    "region",
+]
+
+EXPECTED_COLUMNS = set(
+    NUMERIC_COLUMNS + CATEGORICAL_COLUMNS + ["churn"]
+)
+
+MAX_MISSING_RATE = 0.05
 
 
 def data_quality_checks(df: pd.DataFrame) -> None:
-    """
-    Valide la qualité minimale du DataFrame d'entrée.
+    """Contrôle le schéma, les valeurs manquantes et les types."""
 
+    missing_columns = EXPECTED_COLUMNS.difference(df.columns)
 
-    Cette fonction lève une exception si :
-    - des colonnes attendues sont manquantes ;
-    - un champ présente plus de 5 % de valeurs nulles ;
-    - certains champs supposés numériques ne le sont pas.
-
-
-    Paramètres
-    ----------
-    df : pd.DataFrame
-        Jeu de données à valider.
-
-
-    Exceptions
-    ----------
-    ValueError
-        Si le schéma ou les taux de valeurs manquantes ne sont pas conformes.
-    """
-    expected = {
-        "tenure_months",
-        "num_complaints",
-        "avg_session_minutes",
-        "plan_type",
-        "region",
-        "churn",
-    }
-
-
-    # Vérification de la présence de toutes les colonnes attendues
-    missing = expected - set(df.columns)
-    if missing:
-        raise ValueError(f"Colonnes manquantes dans le dataset : {missing}")
-
-
-    # Taux de valeurs manquantes (en proportion)
-    null_rate = df.isna().mean().to_dict()
-    too_null = {name: rate for name, rate in null_rate.items() if rate > 0.05}
-    if too_null:
+    if missing_columns:
         raise ValueError(
-            "Trop de valeurs manquantes (> 5 %) pour les colonnes : "
-            f"{too_null}"
+            f"Schéma incomplet : colonnes absentes {missing_columns}"
         )
 
+    missing_rates = df.isna().mean()
 
-    # Vérification du type numérique pour les variables quantitatives
-    if not pd.api.types.is_numeric_dtype(df["tenure_months"]):
-        raise ValueError("La colonne 'tenure_months' doit être numérique.")
+    invalid_rates = missing_rates[
+        missing_rates > MAX_MISSING_RATE
+    ]
 
+    if not invalid_rates.empty:
+        raise ValueError(
+            "Le taux de valeurs manquantes dépasse 5 % : "
+            f"{invalid_rates.to_dict()}"
+        )
 
-    if not pd.api.types.is_numeric_dtype(df["num_complaints"]):
-        raise ValueError("La colonne 'num_complaints' doit être numérique.")
-
-
-    if not pd.api.types.is_numeric_dtype(df["avg_session_minutes"]):
-        raise ValueError("La colonne 'avg_session_minutes' doit être numérique.")
-
-
-
-# ---------------------------------------------------------------------------
-# Fonctions utilitaires
-# ---------------------------------------------------------------------------
-
+    for column in NUMERIC_COLUMNS:
+        if not pd.api.types.is_numeric_dtype(df[column]):
+            raise ValueError(
+                f"Type invalide pour '{column}' : "
+                "une variable numérique est attendue."
+            )
 
 
 def clean_raw_data(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Applique les transformations de nettoyage de base au dataset brut.
+    """Applique les transformations de nettoyage."""
 
+    cleaned = df.copy()
 
-    Opérations réalisées :
-    - clip des valeurs négatives de `avg_session_minutes` à 0.0 ;
-    - mise en minuscules et strip des espaces pour `plan_type` ;
-    - mise en majuscules et strip des espaces pour `region`.
-
-
-    Paramètres
-    ----------
-    df : pd.DataFrame
-        DataFrame issu de `raw.csv`.
-
-
-    Retour
-    ------
-    pd.DataFrame
-        DataFrame nettoyé.
-    """
-    df = df.copy()
-
-
-    df["avg_session_minutes"] = df["avg_session_minutes"].clip(lower=0.0)
-
-
-    df["plan_type"] = (
-        df["plan_type"]
-        .astype(str)
-        .str.lower()
-        .str.strip()
+    # Correction des durées négatives
+    cleaned["avg_session_minutes"] = (
+        cleaned["avg_session_minutes"].clip(lower=0.0)
     )
 
+    # Harmonisation des variables catégorielles
+    transformations = {
+        "plan_type": "lower",
+        "region": "upper",
+    }
 
-    df["region"] = (
-        df["region"]
-        .astype(str)
-        .str.upper()
-        .str.strip()
-    )
+    for column, operation in transformations.items():
 
+        values = cleaned[column].astype(str).str.strip()
 
-    return df
+        if operation == "lower":
+            cleaned[column] = values.str.lower()
+        else:
+            cleaned[column] = values.str.upper()
 
+    return cleaned
 
 
 def compute_numeric_stats(
     df: pd.DataFrame,
     numeric_cols: list[str],
 ) -> dict[str, dict[str, float]]:
-    """
-    Calcule la moyenne et l'écart-type des colonnes numériques.
+    """Calcule les statistiques descriptives des variables numériques."""
 
-
-    L'écart-type est calculé avec `ddof=1` (écart-type de l'échantillon).
-    Si l'écart-type vaut 0, on force à 1.0 pour éviter les divisions par 0
-    lors d'une éventuelle normalisation (z-score).
-
-
-    Paramètres
-    ----------
-    df : pd.DataFrame
-        Jeu de données prétraité.
-    numeric_cols : list[str]
-        Liste des noms de colonnes numériques à analyser.
-
-
-    Retour
-    ------
-    dict[str, dict[str, float]]
-        Dictionnaire du type :
-        {
-            "col": {"mean": ..., "std": ...},
-            ...
+    return {
+        column: {
+            "mean": float(df[column].mean()),
+            "std": float(df[column].std(ddof=1) or 1.0),
         }
-    """
-    stats: dict[str, dict[str, float]] = {}
+        for column in numeric_cols
+    }
 
 
-    for col in numeric_cols:
-        mean_value = float(df[col].mean())
-        std_value = float(df[col].std(ddof=1) or 1.0)
+def load_raw_dataset() -> pd.DataFrame:
+    """Charge les données brutes en préservant le code régional NA."""
 
-
-        stats[col] = {
-            "mean": mean_value,
-            "std": std_value,
-        }
-
-
-    return stats
-
-
-
-# ---------------------------------------------------------------------------
-# Point d'entrée script
-# ---------------------------------------------------------------------------
-
-
-
-def main() -> None:
-    if not RAW_PATH.exists():
+    if not RAW_PATH.is_file():
         raise FileNotFoundError(
-            f"Fichier brut introuvable : {RAW_PATH}. "
-            "Exécutez d'abord le script de génération."
+            f"Source de données indisponible : {RAW_PATH}. "
+            "Exécutez generate_data.py avant le prétraitement."
         )
 
-
-    # Preserve the region code "NA".
-    df_raw = pd.read_csv(
+    return pd.read_csv(
         RAW_PATH,
         keep_default_na=False,
         na_values=[""],
     )
 
 
-    df_clean = clean_raw_data(df_raw)
-    data_quality_checks(df_clean)
+def main() -> None:
+    print("=== Prétraitement des données clients ===")
 
+    raw_dataset = load_raw_dataset()
+
+    processed_dataset = clean_raw_data(raw_dataset)
+
+    data_quality_checks(processed_dataset)
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    df_clean.to_csv(PROCESSED_PATH, index=False)
 
+    processed_dataset.to_csv(
+        PROCESSED_PATH,
+        index=False,
+    )
 
-    print(f"[OK] Fichier prétraité généré : {PROCESSED_PATH}")
-    print("[INFO] Préparation des données en cours")
-
+    print("[OK] Contrôles qualité validés.")
+    print(f"Nombre de lignes traitées : {len(processed_dataset)}")
+    print(f"Nombre de colonnes : {len(processed_dataset.columns)}")
+    print(f"[SUCCESS] Dataset nettoyé enregistré : {PROCESSED_PATH}")
 
 
 if __name__ == "__main__":
