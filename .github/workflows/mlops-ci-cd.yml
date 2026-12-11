@@ -1,0 +1,148 @@
+name: MLOps CI/CD - GitFlow
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - "feature/**"
+      - "release/**"
+      - "hotfix/**"
+
+  pull_request:
+    branches:
+      - main
+      - develop
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  # JOB 1 : Intégration continue et contrôle du code
+  ci:
+    name: CI - Code Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Récupérer le code source
+        uses: actions/checkout@v4
+
+      - name: Configurer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ vars.PY_VERSION }}
+
+      - name: Mettre en cache les dépendances pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('**/requirements.txt') }}
+
+      - name: Installation des bibliothèques Python
+        run: |
+          python -m pip install --upgrade pip
+          pip install dvc pandas numpy scikit-learn joblib
+
+      - name: Contrôler la syntaxe du code Python
+        run: python -m compileall -q src
+
+
+  # JOB 2 : Entraînement et validation du modèle ML
+  ml_validation:
+    name: MLOps - Model Training and Validation
+    needs: ci
+    runs-on: ubuntu-latest
+
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/develop' ||
+       github.ref == 'refs/heads/main' ||
+       startsWith(github.ref, 'refs/heads/release/')))
+
+    steps:
+      - name: Récupérer le code source
+        uses: actions/checkout@v4
+
+      - name: Initialiser l'environnement Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ vars.PY_VERSION }}
+
+      - name: Installer les dépendances du pipeline
+        run: |
+          python -m pip install --upgrade pip
+          pip install dvc pandas numpy scikit-learn joblib
+
+      - name: Visualiser les étapes du pipeline DVC
+        run: dvc dag
+
+      - name: Reproduire le pipeline Machine Learning
+        run: dvc repro
+
+      - name: Contrôler les performances du modèle
+        env:
+          F1_THRESHOLD: ${{ vars.F1_GATE_THRESHOLD }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          min_f1 = float(os.environ["F1_THRESHOLD"])
+
+          with open("reports/metrics.json", encoding="utf-8") as file:
+              results = json.load(file)
+
+          model_f1 = float(results["f1"])
+
+          print(f"F1-score obtenu : {model_f1:.4f}")
+          print(f"Seuil minimal requis : {min_f1:.4f}")
+
+          if model_f1 < min_f1:
+              raise SystemExit("Quality Gate FAILED : seuil non atteint")
+
+          print("Quality Gate PASSED : modele valide")
+          PY
+
+      - name: Sauvegarder les artefacts du pipeline ML
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml-artifacts
+          path: |
+            models/
+            registry/
+            reports/
+          if-no-files-found: error
+
+
+  # JOB 3 : Livraison continue vers staging (simulation)
+  cd:
+    name: CD - Staging Deployment
+    needs: ml_validation
+    runs-on: ubuntu-latest
+
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main'
+
+    environment: staging
+
+    steps:
+      - name: Récupérer les artefacts ML validés
+        uses: actions/download-artifact@v4
+        with:
+          name: ml-artifacts
+          path: release_artifacts
+
+      - name: Simuler la livraison vers staging
+        env:
+          APP_ENV: ${{ vars.APP_ENV }}
+        run: |
+          echo "=== DEPLOYMENT SIMULATION ==="
+          echo "Target environment: $APP_ENV"
+          echo "Available validated artifacts:"
+          ls -R release_artifacts
+          echo "Deployment simulation successful"
